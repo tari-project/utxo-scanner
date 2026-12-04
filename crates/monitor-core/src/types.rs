@@ -1,7 +1,7 @@
 // Copyright 2026 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 use chrono::{DateTime, Utc};
 use tari_ootle_common_types::{StateVersion, shard::Shard};
@@ -85,13 +85,25 @@ impl FromStr for DecryptState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ViewKeyRow {
     pub id: i64,
     pub label: String,
     pub secret: [u8; 32],
     pub public: RistrettoPublicKeyBytes,
     pub created_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for ViewKeyRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ViewKeyRow")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("secret", &"<redacted>")
+            .field("public", &self.public)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -178,5 +190,25 @@ pub struct ShardBatch {
 impl ShardBatch {
     pub fn is_empty(&self) -> bool {
         self.unspent.is_empty() && self.spends.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_key_row_debug_redacts_secret_bytes() {
+        let row = ViewKeyRow {
+            id: 7,
+            label: "auditor".to_string(),
+            secret: [0x42; 32],
+            public: RistrettoPublicKeyBytes::from_bytes(&[0x11; 32]).unwrap(),
+            created_at: Utc::now(),
+        };
+        let rendered = format!("{row:?}");
+        assert!(rendered.contains("auditor"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("66"));
     }
 }

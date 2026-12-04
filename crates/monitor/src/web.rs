@@ -21,9 +21,17 @@ pub async fn index() -> Response {
 }
 
 pub async fn asset(uri: Uri, Path(path): Path<String>) -> Response {
-    let _ = uri;
-    if Assets::get(&path).is_some() {
-        serve(&path)
+    let trimmed = path.trim_start_matches('/');
+    if trimmed == "api" || trimmed.starts_with("api/") || uri.path() == "/api" || uri.path().starts_with("/api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"error":"not found"}"#,
+        )
+            .into_response();
+    }
+    if Assets::get(trimmed).is_some() {
+        serve(trimmed)
     } else {
         // Unknown non-API path: hand back index.html so client-side routing works.
         serve("index.html")
@@ -45,5 +53,33 @@ fn serve(path: &str) -> Response {
             "UI assets not embedded; build the web frontend (npm run build) and rebuild.",
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unmatched_api_paths_return_json_not_found_instead_of_spa_index() {
+        let resp = asset("/api/unknown".parse().unwrap(), Path("api/unknown".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        let root_api = asset("/api".parse().unwrap(), Path("api".to_string())).await;
+        assert_eq!(root_api.status(), StatusCode::NOT_FOUND);
+
+        let spa_route = asset("/ledger".parse().unwrap(), Path("ledger".to_string())).await;
+        assert_eq!(spa_route.status(), StatusCode::OK);
+        assert_eq!(
+            spa_route
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html")
+        );
     }
 }

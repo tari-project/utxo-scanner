@@ -1,6 +1,8 @@
 // Copyright 2026 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
+use std::collections::HashSet;
+
 use ootle_rs::provider::StealthUtxoFrame;
 use tari_ootle_common_types::shard::Shard;
 
@@ -10,12 +12,18 @@ use crate::types::{ShardBatch, SpendEvent, SpendKind};
 pub enum AssemblyError {
     #[error("StartOfShard for shard {new} received while shard {pending} is still open")]
     StartWhileOpen { pending: Shard, new: Shard },
+    #[error("invalid UTXO shard {shard} (expected 1..=256)")]
+    InvalidShard { shard: Shard },
+    #[error("duplicate StartOfShard for shard {shard} in the same stream pass")]
+    DuplicateShard { shard: Shard },
     #[error("update frame received before any StartOfShard")]
     UpdateWithoutStart,
     #[error("EndOfShard received before any StartOfShard")]
     EndWithoutStart,
     #[error("EndOfShard for shard {end} does not match open shard {open}")]
     ShardMismatch { open: Shard, end: Shard },
+    #[error("shard {shard} declared {expected} update(s) in StartOfShard, but stream delivered {actual}")]
+    UpdateCountMismatch { shard: Shard, expected: u32, actual: usize },
 }
 
 /// Groups the flat frame sequence of a stream pass into per-shard [`ShardBatch`]es.
@@ -25,6 +33,7 @@ pub enum AssemblyError {
 #[derive(Debug, Default)]
 pub struct BatchAssembler {
     current: Option<ShardBatch>,
+    completed: HashSet<Shard>,
 }
 
 impl BatchAssembler {
@@ -51,6 +60,12 @@ impl BatchAssembler {
                         new: shard,
                     });
                 }
+                if shard.is_global() || shard > Shard::max() {
+                    return Err(AssemblyError::InvalidShard { shard });
+                }
+                if self.completed.contains(&shard) {
+                    return Err(AssemblyError::DuplicateShard { shard });
+                }
                 self.current = Some(ShardBatch {
                     shard,
                     max_state_version,
@@ -61,12 +76,12 @@ impl BatchAssembler {
                 Ok(None)
             },
             StealthUtxoFrame::Unspent { tag, public_nonce } => {
-                let batch = self.current.as_mut().ok_or(AssemblyError::UpdateWithoutStart)?;
+                let batch = self.current_for_update()?;
                 batch.unspent.push((tag, public_nonce));
                 Ok(None)
             },
             StealthUtxoFrame::Spent { id, version } => {
-                let batch = self.current.as_mut().ok_or(AssemblyError::UpdateWithoutStart)?;
+                let batch = self.current_for_update()?;
                 batch.spends.push(SpendEvent {
                     id,
                     kind: SpendKind::Spent,
@@ -75,7 +90,7 @@ impl BatchAssembler {
                 Ok(None)
             },
             StealthUtxoFrame::Burnt { id, version } => {
-                let batch = self.current.as_mut().ok_or(AssemblyError::UpdateWithoutStart)?;
+                let batch = self.current_for_update()?;
                 batch.spends.push(SpendEvent {
                     id,
                     kind: SpendKind::Burnt,
@@ -87,13 +102,23 @@ impl BatchAssembler {
                 shard,
                 max_state_version,
             } => {
-                let mut batch = self.current.take().ok_or(AssemblyError::EndWithoutStart)?;
-                if batch.shard != shard {
+                let open = self.current.as_ref().ok_or(AssemblyError::EndWithoutStart)?;
+                if open.shard != shard {
                     return Err(AssemblyError::ShardMismatch {
-                        open: batch.shard,
+                        open: open.shard,
                         end: shard,
                     });
                 }
+                let actual = open.unspent.len() + open.spends.len();
+                if actual != open.num_updates as usize {
+                    return Err(AssemblyError::UpdateCountMismatch {
+                        shard: open.shard,
+                        expected: open.num_updates,
+                        actual,
+                    });
+                }
+                let mut batch = self.current.take().expect("open shard verified above");
+                self.completed.insert(shard);
                 // The end-of-shard watermark is authoritative for the resume cursor.
                 if max_state_version > batch.max_state_version {
                     batch.max_state_version = max_state_version;
@@ -101,6 +126,19 @@ impl BatchAssembler {
                 Ok(Some(batch))
             },
         }
+    }
+
+    fn current_for_update(&mut self) -> Result<&mut ShardBatch, AssemblyError> {
+        let batch = self.current.as_mut().ok_or(AssemblyError::UpdateWithoutStart)?;
+        let actual = batch.unspent.len() + batch.spends.len();
+        if actual >= batch.num_updates as usize {
+            return Err(AssemblyError::UpdateCountMismatch {
+                shard: batch.shard,
+                expected: batch.num_updates,
+                actual: actual.saturating_add(1),
+            });
+        }
+        Ok(batch)
     }
 }
 
@@ -216,5 +254,73 @@ mod tests {
         assembler.push(sos(1, 10, 0)).unwrap();
         let err = assembler.push(eos(2, 10)).unwrap_err();
         assert!(matches!(err, AssemblyError::ShardMismatch { .. }));
+        assert!(
+            !assembler.is_idle(),
+            "a mismatched EndOfShard must not clear the still-open shard"
+        );
+    }
+
+    #[test]
+    fn truncated_or_overrun_update_count_is_an_error() {
+        // Fewer update frames than StartOfShard.num_updates must fail on EndOfShard.
+        let mut truncated = BatchAssembler::new();
+        truncated.push(sos(1, 10, 2)).unwrap();
+        truncated
+            .push(StealthUtxoFrame::Unspent {
+                tag: UtxoTag::new(1),
+                public_nonce: nonce(1),
+            })
+            .unwrap();
+        let err = truncated.push(eos(1, 10)).unwrap_err();
+        assert!(matches!(err, AssemblyError::UpdateCountMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        }));
+        assert!(!truncated.is_idle());
+
+        // More update frames than StartOfShard.num_updates must fail immediately on the excess frame.
+        let mut overrun = BatchAssembler::new();
+        overrun.push(sos(1, 10, 1)).unwrap();
+        overrun
+            .push(StealthUtxoFrame::Unspent {
+                tag: UtxoTag::new(1),
+                public_nonce: nonce(1),
+            })
+            .unwrap();
+        let err = overrun
+            .push(StealthUtxoFrame::Unspent {
+                tag: UtxoTag::new(2),
+                public_nonce: nonce(2),
+            })
+            .unwrap_err();
+        assert!(matches!(err, AssemblyError::UpdateCountMismatch {
+            expected: 1,
+            actual: 2,
+            ..
+        }));
+    }
+
+    #[test]
+    fn invalid_or_duplicate_shard_is_an_error() {
+        let mut global = BatchAssembler::new();
+        assert!(matches!(
+            global.push(sos(0, 10, 0)).unwrap_err(),
+            AssemblyError::InvalidShard { .. }
+        ));
+
+        let mut out_of_range = BatchAssembler::new();
+        assert!(matches!(
+            out_of_range.push(sos(257, 10, 0)).unwrap_err(),
+            AssemblyError::InvalidShard { .. }
+        ));
+
+        let mut dup = BatchAssembler::new();
+        dup.push(sos(1, 10, 0)).unwrap();
+        assert!(dup.push(eos(1, 10)).unwrap().is_some());
+        assert!(matches!(
+            dup.push(sos(1, 20, 0)).unwrap_err(),
+            AssemblyError::DuplicateShard { .. }
+        ));
     }
 }
