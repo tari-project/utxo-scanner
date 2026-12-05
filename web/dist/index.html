@@ -214,6 +214,7 @@
       <select id="f-resource" title="resource"></select>
       <select id="f-spend"><option value="">spend · any</option><option>Unspent</option><option>Spent</option><option>Burnt</option></select>
       <select id="f-decrypt"><option value="">decrypt · any</option><option>Decrypting</option><option>Decrypted</option><option>Failed</option><option>FailedOutOfRange</option><option>NoCiphertext</option></select>
+      <input id="f-utxo-id" placeholder="utxo id…" spellcheck="false" style="width:170px;padding:7px 9px" />
       <button class="ghost" id="f-apply">Filter</button>
       <button class="ghost" id="f-reprocess" title="Re-enqueue out-of-range rows">Reprocess ⤴</button>
       <div class="spacer"></div>
@@ -234,27 +235,97 @@
 <script>
 const $ = s => document.querySelector(s);
 const el = (t, a={}, ...kids) => { const e = document.createElement(t); for (const k in a) { if (k==='class') e.className=a[k]; else if (k==='html') e.innerHTML=a[k]; else e.setAttribute(k,a[k]); } for (const c of kids) e.append(c); return e; };
-const state = { resources: [], divisibility: {}, cursor: null, rows: [] };
+const state = { resources: [], divisibility: {}, cursor: null, rows: [], pages: 0, reqSeq: 0 };
+const MAX_SAFE_BIGINT = 9007199254740991n;
+
+// Quotes JSON integer literals outside strings whose magnitude exceeds IEEE-754 safe integers
+// so 64-bit UTXO balances, lookup bounds, and state versions decode without precision loss.
+function parseJsonPreservingU64(text) {
+  let out = '';
+  let inStr = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      let j = i + (ch === '-' ? 1 : 0);
+      while (j < text.length && text[j] >= '0' && text[j] <= '9') j += 1;
+      let isFloat = false;
+      if (j < text.length && text[j] === '.') {
+        isFloat = true;
+        j += 1;
+        while (j < text.length && text[j] >= '0' && text[j] <= '9') j += 1;
+      }
+      if (j < text.length && (text[j] === 'e' || text[j] === 'E')) {
+        isFloat = true;
+        j += 1;
+        if (j < text.length && (text[j] === '+' || text[j] === '-')) j += 1;
+        while (j < text.length && text[j] >= '0' && text[j] <= '9') j += 1;
+      }
+      const num = text.slice(i, j);
+      const digits = ch === '-' ? num.slice(1) : num;
+      if (!isFloat && digits.length >= 16) {
+        try {
+          const bi = BigInt(num);
+          if (bi > MAX_SAFE_BIGINT || bi < -MAX_SAFE_BIGINT) {
+            out += '"' + num + '"';
+            i = j;
+            continue;
+          }
+        } catch {}
+      }
+      out += num;
+      i = j;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return JSON.parse(out);
+}
 
 async function api(path, opts) {
   const r = await fetch('/api' + path, { headers: { 'content-type': 'application/json' }, ...opts });
+  const text = r.status === 204 ? '' : await r.text();
   if (!r.ok) {
     let msg = r.statusText;
-    try { msg = (await r.json()).error || msg; } catch {}
+    try { msg = parseJsonPreservingU64(text).error || msg; } catch {}
     throw new Error(msg);
   }
-  return r.status === 204 ? null : r.json();
+  return r.status === 204 || !text ? null : parseJsonPreservingU64(text);
 }
 function toast(msg, kind='ok') {
   const t = el('div', { class: 'toast ' + kind }, msg);
   $('#toasts').append(t);
   setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .4s'; setTimeout(() => t.remove(), 400); }, 4200);
 }
-const short = h => h ? h.slice(0, 10) + '…' + h.slice(-6) : '';
+const short = h => {
+  if (!h) return '';
+  const m = /^([a-z]+_)(.+)$/i.exec(h);
+  const head = m ? m[1].length + 8 : 10;
+  return h.length > head + 7 ? h.slice(0, head) + '…' + h.slice(-6) : h;
+};
 function fmtValue(v, div) {
   if (v == null) return { txt: '—', dim: true };
-  if (!div) return { txt: String(v), dim: false };
-  const s = String(v).padStart(div + 1, '0');
+  const raw = typeof v === 'bigint' ? v.toString() : String(v).trim();
+  if (!div || !/^\d+$/.test(raw)) return { txt: raw, dim: false };
+  const s = raw.padStart(div + 1, '0');
   const whole = s.slice(0, -div) || '0';
   const frac = s.slice(-div).replace(/0+$/, '');
   return { txt: whole + (frac ? '.' + frac : ''), dim: false };
@@ -265,7 +336,7 @@ async function loadStatus() {
   try {
     const s = await api('/status');
     $('#hs-indexer').innerHTML = '<span class="dot on"></span>online';
-    $('#hs-lookup').textContent = s.lookup.min.toLocaleString() + '–' + s.lookup.max.toLocaleString();
+    $('#hs-lookup').textContent = BigInt(s.lookup.min).toLocaleString() + '–' + BigInt(s.lookup.max).toLocaleString();
     $('#hs-workers').textContent = s.workers_available + ' free';
   } catch (e) {
     $('#hs-indexer').innerHTML = '<span class="dot off"></span>offline';
@@ -308,7 +379,7 @@ $('#vk-add').onclick = async () => {
     const r = await api('/view-keys', { method: 'POST', body: JSON.stringify({ label, secret_hex }) });
     toast('Added key #' + r.id + ' · ' + short(r.public));
     $('#vk-label').value = ''; $('#vk-secret').value = '';
-    loadViewKeys();
+    await loadViewKeys();
   } catch (e) { toast(e.message, 'err'); }
 };
 
@@ -318,12 +389,15 @@ function countsBar(c) {
   const meter = el('div', { class: 'meter' });
   for (const [, col, n] of segs) if (n) meter.append(el('i', { style: `width:${(n / total) * 100}%;background:${col}` }));
   const line = el('div', { class: 'counts' },
-    el('span', { html: `<b>${c.total}</b> total` }),
-    el('span', { html: `<b>${c.unspent}</b> unspent` }),
-    el('span', { html: `<b>${c.decrypted}</b> decrypted` }),
-    el('span', { html: `<b>${c.decrypting}</b> pending` }),
-    el('span', { html: `<b>${c.failed_out_of_range}</b> out-of-range` }),
-    el('span', { html: `<b>${c.no_ciphertext}</b> pruned` }),
+    el('span', { html: `<b>${Number(c.total)}</b> total` }),
+    el('span', { html: `<b>${Number(c.unspent)}</b> unspent` }),
+    el('span', { html: `<b>${Number(c.spent)}</b> spent` }),
+    el('span', { html: `<b>${Number(c.burnt)}</b> burnt` }),
+    el('span', { html: `<b>${Number(c.decrypted)}</b> decrypted` }),
+    el('span', { html: `<b>${Number(c.decrypting)}</b> pending` }),
+    el('span', { html: `<b>${Number(c.failed)}</b> failed` }),
+    el('span', { html: `<b>${Number(c.failed_out_of_range)}</b> out-of-range` }),
+    el('span', { html: `<b>${Number(c.no_ciphertext)}</b> pruned` }),
   );
   return el('div', {}, meter, line);
 }
@@ -343,7 +417,7 @@ async function loadResources() {
     const btns = el('div', { class: 'rowbtns', style: 'margin-left:auto' });
     const toggle = el('button', { class: r.active ? 'ghost' : '' }, r.active ? 'Disable' : 'Enable');
     toggle.onclick = async () => {
-      try { await api('/resources/' + encodeURIComponent(r.address) + (r.active ? '/disable' : '/enable'), { method: 'POST' }); toast((r.active ? 'Disabled' : 'Enabled') + ' resource'); loadResources(); }
+      try { await api('/resources/' + encodeURIComponent(r.address) + (r.active ? '/disable' : '/enable'), { method: 'POST' }); toast((r.active ? 'Disabled' : 'Enabled') + ' resource'); await loadResources(); }
       catch (e) { toast(e.message, 'err'); }
     };
     btns.append(toggle);
@@ -361,7 +435,8 @@ $('#res-add').onclick = async () => {
     const r = await api('/resources', { method: 'POST', body: JSON.stringify({ resource_address: addr }) });
     toast('Now monitoring ' + short(r.address));
     $('#res-addr').value = '';
-    loadResources();
+    await loadResources();
+    await loadUtxos(true);
   } catch (e) { toast(e.message, 'err'); }
   finally { btn.disabled = false; btn.textContent = 'Monitor'; }
 };
@@ -373,24 +448,39 @@ function syncResourceFilter() {
   for (const r of state.resources) sel.append(el('option', { value: r.address }, short(r.address)));
   if (prev && state.resources.some(r => r.address === prev)) sel.value = prev;
 }
-function utxoQuery(reset) {
-  const resource = $('#f-resource').value;
+function utxoQuery(reset, resource) {
   if (!resource) return null;
   const p = new URLSearchParams({ resource, limit: '50' });
   if ($('#f-spend').value) p.set('spend_state', $('#f-spend').value);
   if ($('#f-decrypt').value) p.set('decrypt_state', $('#f-decrypt').value);
+  const utxoIdEl = $('#f-utxo-id');
+  const utxoId = utxoIdEl ? utxoIdEl.value.trim() : '';
+  if (utxoId) p.set('utxo_id', utxoId);
   if (!reset && state.cursor) p.set('cursor', state.cursor);
   return p;
 }
 async function loadUtxos(reset = true) {
-  const p = utxoQuery(reset);
+  const resource = $('#f-resource').value;
+  const p = utxoQuery(reset, resource);
   const tb = $('#utxo-rows');
-  if (!p) { tb.innerHTML = ''; tb.append(el('tr', {}, el('td', { colspan: 6, class: 'empty' }, 'Add a resource to view its UTXOs.'))); $('#utxo-more').innerHTML = ''; $('#utxo-count').textContent = ''; return; }
+  const seq = ++state.reqSeq;
+  if (!p) {
+    state.rows = [];
+    state.cursor = null;
+    state.pages = 0;
+    tb.innerHTML = '';
+    tb.append(el('tr', {}, el('td', { colspan: 6, class: 'empty' }, 'Add a resource to view its UTXOs.')));
+    $('#utxo-more').innerHTML = '';
+    $('#utxo-count').textContent = '';
+    return;
+  }
   const page = await api('/utxos?' + p.toString());
-  if (reset) { state.rows = []; tb.innerHTML = ''; }
+  if (seq !== state.reqSeq || $('#f-resource').value !== resource) return;
+  if (reset) { state.rows = []; state.pages = 0; tb.innerHTML = ''; }
   state.rows.push(...page.items);
   state.cursor = page.next_cursor;
-  const div = state.divisibility[$('#f-resource').value];
+  state.pages += 1;
+  const div = state.divisibility[resource];
   if (reset && !page.items.length) { tb.append(el('tr', {}, el('td', { colspan: 6, class: 'empty' }, 'No matching UTXOs.'))); }
   for (const u of page.items) {
     const v = fmtValue(u.value, div);
@@ -405,25 +495,35 @@ async function loadUtxos(reset = true) {
   }
   $('#utxo-count').textContent = state.rows.length + ' shown';
   const more = $('#utxo-more'); more.innerHTML = '';
-  if (state.cursor) { const b = el('button', { class: 'ghost' }, 'Load more'); b.onclick = () => loadUtxos(false); more.append(b); }
+  if (state.cursor) {
+    const b = el('button', { class: 'ghost' }, 'Load more');
+    b.onclick = () => loadUtxos(false).catch(e => toast(e.message, 'err'));
+    more.append(b);
+  }
 }
-$('#f-apply').onclick = () => loadUtxos(true);
-$('#f-resource').onchange = () => loadUtxos(true);
+$('#f-apply').onclick = () => loadUtxos(true).catch(e => toast(e.message, 'err'));
+$('#f-resource').onchange = () => loadUtxos(true).catch(e => toast(e.message, 'err'));
 $('#f-reprocess').onclick = async () => {
   const resource = $('#f-resource').value;
-  try { const r = await api('/reprocess-failed' + (resource ? '?resource=' + encodeURIComponent(resource) : ''), { method: 'POST' }); toast('Re-enqueued ' + r.requeued + ' out-of-range row(s)'); }
-  catch (e) { toast(e.message, 'err'); }
+  try {
+    const r = await api('/reprocess-failed' + (resource ? '?resource=' + encodeURIComponent(resource) : ''), { method: 'POST' });
+    toast('Re-enqueued ' + r.requeued + ' out-of-range row(s)');
+    await Promise.allSettled([loadResources(), loadUtxos(true)]);
+  } catch (e) { toast(e.message, 'err'); }
 };
 
-function refreshKeysAndResources() { loadViewKeys(); loadResources(); }
+function refreshKeysAndResources() {
+  Promise.allSettled([loadViewKeys(), loadResources()]).then(() => loadUtxos(true).catch(() => {}));
+}
 async function tick() {
-  loadStatus();
-  loadResources();
-  if ($('#f-auto').checked) loadUtxos(true);
+  await Promise.allSettled([loadStatus(), loadResources()]);
+  if ($('#f-auto').checked && state.pages <= 1) {
+    try { await loadUtxos(true); } catch {}
+  }
 }
 async function boot() {
   await Promise.allSettled([loadStatus(), loadViewKeys(), loadResources()]);
-  loadUtxos(true);
+  try { await loadUtxos(true); } catch (e) { toast(e.message, 'err'); }
   setInterval(tick, 5000);
 }
 boot();
